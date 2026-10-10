@@ -267,6 +267,9 @@ impl BlockManager {
         std::mem::swap(&mut state.eviction_pickers, &mut pickers);
         assert!(pickers.is_empty());
 
+        // Restore the clean-block reserve a recovered device may lack.
+        let reclaim = self.reclaim_if_needed(&mut state);
+
         let metrics = &self.inner.metrics;
         metrics
             .storage_block_engine_block_clean
@@ -280,6 +283,8 @@ impl BlockManager {
         metrics
             .storage_block_engine_block_reclaiming
             .absolute(state.reclaiming_blocks.len() as _);
+        drop(state);
+        self.spawn_reclaim(reclaim);
     }
 
     pub fn blocks(&self) -> usize {
@@ -308,7 +313,11 @@ impl BlockManager {
                 } else {
                     let (tx, rx) = oneshot::channel();
                     state.clean_block_waiters.push(tx);
+                    // Nothing else triggers a reclaim while no block is being written, so a waiter
+                    // must start one or it can wait forever (e.g. after recovering with 0 clean blocks).
+                    let reclaim = this.reclaim_if_needed(&mut state);
                     drop(state);
+                    this.spawn_reclaim(reclaim);
                     rx
                 }
             };
@@ -575,10 +584,9 @@ mod tests {
     #[cfg(not(madsim))]
     #[test]
     fn test_reclaim_dropped_by_spawner_does_not_deadlock() {
-        let dir = tempfile::tempdir().unwrap();
-        let block_manager = block_manager_for_test(dir.path());
-
-        run_with_timeout(move || {
+        run_with_timeout(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let block_manager = block_manager_for_test(dir.path());
             let runtime = tokio::runtime::Builder::new_current_thread().build().unwrap();
 
             // Taking the last clean block reclaims, and the spawner drops the reclaim at once.

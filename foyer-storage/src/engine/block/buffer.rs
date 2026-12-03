@@ -321,6 +321,10 @@ pub struct Splitter;
 
 impl Splitter {
     pub fn split(ctx: &mut SplitCtx, mut bytes: IoSlice, entry_infos: Vec<BufferEntryInfo>) -> Batch {
+        // A flush barrier or a tombstone-only batch needs no data block.
+        if entry_infos.is_empty() {
+            return Batch { blocks: vec![], bytes };
+        }
         let mut batch = Batch {
             blocks: vec![Block { blob_parts: vec![] }],
             bytes: bytes.clone(),

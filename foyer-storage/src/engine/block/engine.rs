@@ -887,15 +887,16 @@ mod tests {
 
     /// 4 files, fifo eviction, 16 KiB block, 64 KiB capacity.
     async fn engine_for_test(dir: impl AsRef<Path>) -> Arc<BlockEngine<u64, Vec<u8>, TestProperties>> {
-        store_for_test_with_reinsertion_filter(dir, StorageFilter::new().with_condition(RejectAll)).await
+        test_store(dir, 4, StorageFilter::new().with_condition(RejectAll)).await
     }
 
-    async fn store_for_test_with_reinsertion_filter(
+    async fn test_store(
         dir: impl AsRef<Path>,
+        blocks: usize,
         reinsertion_filter: StorageFilter,
     ) -> Arc<BlockEngine<u64, Vec<u8>, TestProperties>> {
         let device = FsDeviceBuilder::new(dir)
-            .with_capacity(ByteSize::kib(64).as_u64() as _)
+            .with_capacity(blocks * 16 * KB)
             .build()
             .unwrap();
         let spawner = Spawner::current();
@@ -1079,37 +1080,32 @@ mod tests {
         assert_eq!(r6, (6, vec![6; 7 * KB]));
     }
 
-    /// A device recovered with no clean block must still accept writes: every block holds data
-    /// (as after a stop between a flusher taking the last clean block and its reclaim finishing).
+    /// A recovered block stays readable until a writer needs to reuse it.
     #[test_log::test(tokio::test)]
     async fn test_store_write_after_recovery_without_clean_block() {
         let dir = tempfile::tempdir().unwrap();
-
         let memory = cache_for_test();
-        let store = engine_for_test(dir.path()).await;
-        for i in 0..3 {
-            enqueue(&store, memory.insert(i, vec![i as u8; 11 * KB]));
-            store.wait().await;
-        }
+        let open = || test_store(dir.path(), 1, StorageFilter::new().with_condition(RejectAll));
+        let store = open().await;
+        enqueue(&store, memory.insert(1, vec![1; 11 * KB]));
         store.close().await.unwrap();
         drop(store);
 
-        // Overwrite every block file with a written one, so recovery finds 0 clean blocks.
-        let files = std::fs::read_dir(dir.path())
-            .unwrap()
-            .map(|e| e.unwrap().path())
-            .sorted()
-            .collect_vec();
-        let written = files
-            .iter()
-            .find(|p| std::fs::read(p).unwrap().iter().take(4 * KB).any(|&b| b != 0))
-            .unwrap()
-            .clone();
-        for file in files.iter().filter(|p| **p != written) {
-            std::fs::copy(&written, file).unwrap();
-        }
+        // Opening and closing without a write must preserve the only occupied block.
+        let store = open().await;
+        store.inner.block_manager.wait_reclaim().await;
+        assert!(
+            store.load(memory.hash(&1)).await.unwrap().kv().is_some(),
+            "recovery evicted the block"
+        );
+        store.close().await.unwrap();
+        drop(store);
 
-        let store = engine_for_test(dir.path()).await;
+        let store = open().await;
+        assert!(
+            store.load(memory.hash(&1)).await.unwrap().kv().is_some(),
+            "read-only close evicted the block"
+        );
         enqueue(&store, memory.insert(42, vec![42; 11 * KB]));
         tokio::time::timeout(std::time::Duration::from_secs(10), store.wait())
             .await
@@ -1258,8 +1254,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         let memory = cache_for_test();
-        let store = store_for_test_with_reinsertion_filter(
+        let store = test_store(
             dir.path(),
+            4,
             StorageFilter::new().with_condition(Biased::new(vec![1, 3, 5, 7, 9, 11, 13, 15, 17, 19])),
         )
         .await;

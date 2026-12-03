@@ -267,9 +267,6 @@ impl BlockManager {
         std::mem::swap(&mut state.eviction_pickers, &mut pickers);
         assert!(pickers.is_empty());
 
-        // Restore the clean-block reserve a recovered device may lack.
-        let reclaim = self.reclaim_if_needed(&mut state);
-
         let metrics = &self.inner.metrics;
         metrics
             .storage_block_engine_block_clean
@@ -283,8 +280,6 @@ impl BlockManager {
         metrics
             .storage_block_engine_block_reclaiming
             .absolute(state.reclaiming_blocks.len() as _);
-        drop(state);
-        self.spawn_reclaim(reclaim);
     }
 
     pub fn blocks(&self) -> usize {
